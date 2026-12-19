@@ -225,6 +225,24 @@ class ColumnBox(Gtk.Widget):
         self._forget()
         self.queue_resize()
 
+    def set_order(self, children):
+        """Lay the children out in this order, front to back.
+
+        Children keep document order, so ordering *is* the list: re-order it
+        and ask for a fresh allocation.  Nothing is unparented or rebuilt, so
+        a card keeps its state, its meters and its expanded rows.  The widget
+        siblings are moved too, so keyboard focus follows what is drawn.
+
+        A child not named keeps its relative order behind the ones that are,
+        so a caller can order the children it knows about and ignore the rest.
+        """
+        named = [c for c in children if c in self._kids]
+        self._kids = named + [c for c in self._kids if c not in named]
+        for child in self._kids:
+            child.insert_before(self, None)
+        self._forget()
+        self.queue_resize()
+
     def remove(self, child: Gtk.Widget):
         if child not in self._kids:
             return

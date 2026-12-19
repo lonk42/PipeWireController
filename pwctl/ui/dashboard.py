@@ -105,6 +105,87 @@ def dot(css: str = 'dim') -> Gtk.Label:
     return d
 
 
+def _walk(widget):
+    """Every widget in a subtree, the widget itself included."""
+    yield widget
+    child = widget.get_first_child()
+    while child is not None:
+        yield from _walk(child)
+        child = child.get_next_sibling()
+
+
+class _BoardCard:
+    """One arrangeable card on the Overview board.
+
+    The eight cards come from four different builders -- `card()`, the two
+    endpoint cards, the favourites card and a bare box for the status hero --
+    so the arrange controls go in a `Gtk.Overlay` wrapped around each one
+    rather than into any of them.  Nothing about how a card is built has to
+    change for it to become arrangeable.
+    """
+
+    def __init__(self, board, card_id, title, widget, span=False):
+        self.id = card_id
+        self.title = title
+        self.span = span
+        self.widget = widget
+
+        # Top right is where a card's own link sits, so the controls take
+        # its place.  A band has no link there: the status strip's clock is,
+        # so on a band they go to the bottom corner, which is empty.
+        self.strip = Gtk.Box(spacing=2, halign=Gtk.Align.END,
+                             valign=Gtk.Align.END if span
+                             else Gtk.Align.START)
+        self.strip.add_css_class('dash-arrange')
+        self.strip.set_visible(False)
+        for icon, tip, delta in (('go-up-symbolic', 'Move up', -1),
+                                 ('go-down-symbolic', 'Move down', 1)):
+            b = Gtk.Button(icon_name=icon, tooltip_text=tip)
+            b.add_css_class('flat')
+            b.connect('clicked', lambda _b, d=delta: board.move_card(self, d))
+            self.strip.append(b)
+
+        # A word, not a glyph.  The obvious icons for this are the
+        # conceal/reveal eyes, which Breeze does not ship, and every
+        # alternative present in both themes draws as a cross -- which reads
+        # as "delete this card" rather than "put it away for now".
+        self.hide_button = Gtk.Button(label='Hide')
+        self.hide_button.add_css_class('flat')
+        self.hide_button.connect('clicked',
+                                 lambda _b: board.toggle_hidden(self))
+        self.strip.append(self.hide_button)
+
+        self.overlay = Gtk.Overlay()
+        self.overlay.set_child(widget)
+        self.overlay.add_overlay(self.strip)
+        if not span:
+            self.overlay.set_valign(Gtk.Align.START)
+
+        # A card's own action ('Change', 'Add', 'Open mixer'...) sits exactly
+        # where the strip does, so it is faded and switched off while
+        # arranging -- faded rather than hidden, so the header keeps its
+        # height and the cards do not jump as arranging starts and stops.
+        self._links = [w for w in _walk(widget)
+                       if isinstance(w, Gtk.Button)
+                       and w.has_css_class('dash-link')]
+
+    def set_arranging(self, on: bool, hidden: bool):
+        """Show the controls, and say which state the hide button is in."""
+        self.strip.set_visible(on)
+        self.overlay.set_css_classes(['dash-arranging'] if on else [])
+        for link in self._links:
+            link.set_opacity(0.0 if on else 1.0)
+            link.set_sensitive(not on)
+        if on:
+            self.widget.set_opacity(0.45 if hidden else 1.0)
+            self.hide_button.set_label('Show' if hidden else 'Hide')
+            self.hide_button.set_tooltip_text(
+                'Put this card back on the board' if hidden
+                else 'Take this card off the board')
+        else:
+            self.widget.set_opacity(1.0)
+
+
 def card(title: str = '', icon: str = '', *, link: tuple | None = None):
     """A dashboard card.  Returns (card, body) — pack content into `body`.
 
@@ -1315,6 +1396,8 @@ class Dashboard:
         if not debug_tab:
             self.views.connect('notify::visible-child-name',
                                lambda *_: self._save_tab())
+        self.views.connect('notify::visible-child-name',
+                           lambda *_: self._leave_board())
 
         self.widget = root
         self.widget.connect('map', self._on_map)
@@ -1336,6 +1419,78 @@ class Dashboard:
     _header_compact = False  # the header shows icons only (see app.py)
     _header_tight = False    # ...and has no room for the switcher at all
     _on_page = False         # this is the page showing
+    _arranging = False       # the board's arrange controls are showing
+
+    # -------------------------------------------------------- board layout --
+    def _order(self):
+        """The card ids in the order they should appear.
+
+        Saved order first, for the ids that still exist; then anything the
+        save does not mention, at the index it has by default.  That is what
+        makes a card added in a later release appear where its author put it
+        rather than being appended to the end of somebody's arranged board.
+        """
+        by_id = {bc.id: bc for bc in self.board}
+        saved = [i for i in (prefs.get('dashboard_order') or []) if i in by_id]
+        out = list(saved)
+        for i, bc in enumerate(self.board):
+            if bc.id not in out:
+                out.insert(min(i, len(out)), bc.id)
+        return out
+
+    def _apply_board(self):
+        """Push the current order and hidden set into the ColumnBox."""
+        by_id = {bc.id: bc for bc in self.board}
+        ordered = [by_id[i] for i in self._order()]
+        self.cards.set_order([self.arrange_bar, self.alert]
+                             + [bc.overlay for bc in ordered]
+                             + [self.arrange_foot])
+        for bc in ordered:
+            hidden = bc.id in self._hidden
+            # A hidden card stays on the board while arranging, or there
+            # would be no way to reach it and bring it back.
+            bc.overlay.set_visible(self._arranging or not hidden)
+            bc.set_arranging(self._arranging, hidden)
+        self.arrange_bar.set_visible(self._arranging)
+        self.arrange_foot.set_visible(not self._arranging)
+
+    def set_arranging(self, on: bool):
+        """Start or stop arranging the board."""
+        if on == self._arranging:
+            return
+        self._arranging = on
+        self._apply_board()
+        if not on:
+            prefs.save(dashboard_order=self._order(),
+                       dashboard_hidden=sorted(self._hidden))
+
+    def _leave_board(self):
+        """Arranging is about the board: leaving it, for the Mixer or for
+        another page, ends it, so nobody comes back to a board still covered
+        in arrows they have forgotten they turned on."""
+        if not (self._on_page
+                and self.views.get_visible_child_name() == 'overview'):
+            self.set_arranging(False)
+
+    def move_card(self, bc, delta: int):
+        order = self._order()
+        i = order.index(bc.id)
+        j = max(0, min(len(order) - 1, i + delta))
+        if i == j:
+            return
+        order.insert(j, order.pop(i))
+        prefs.save(dashboard_order=order)
+        self._apply_board()
+
+    def toggle_hidden(self, bc):
+        self._hidden.symmetric_difference_update({bc.id})
+        prefs.save(dashboard_hidden=sorted(self._hidden))
+        self._apply_board()
+
+    def reset_board(self):
+        self._hidden.clear()
+        prefs.save(dashboard_order=[], dashboard_hidden=[])
+        self._apply_board()
 
     def _build_view_switcher(self):
         tg = Adw.ToggleGroup(can_shrink=True)
@@ -1412,6 +1567,7 @@ class Dashboard:
         finally:
             self._switching = False
         self._sync_switcher_bar()
+        self._leave_board()
 
     def _sync_switcher(self):
         name = self.views.get_visible_child_name()
@@ -1781,19 +1937,77 @@ class Dashboard:
         # across every column, with the column packing resuming underneath.
         # They were siblings in an outer box before, which lined them up with
         # the scroller instead of with the columns.
+        #
+        # The user can re-order and hide the cards (`_BoardCard`).  The banner
+        # that says so is a band too, shown only while arranging.  The control
+        # that starts it sits at the foot of the board rather than in the
+        # header: the header's layouts are measured (`fit_header` in app.py),
+        # and a fourth control there would have to join every one of them.
+        self.arrange_bar = Gtk.Box(spacing=10)
+        self.arrange_bar.add_css_class('dash-card')
+        self.arrange_bar.add_css_class('dash-arrange-bar')
+        self.arrange_bar.set_visible(False)
+        ab_text = Gtk.Label(
+            xalign=0, hexpand=True, wrap=True,
+            label='Arranging the board. Use the arrows to move a card, and '
+                  'Hide to take one off. Hidden cards stay on the board while '
+                  'you are arranging, so you can put them back.')
+        reset_b = Gtk.Button(label='Reset to default')
+        reset_b.set_valign(Gtk.Align.CENTER)
+        reset_b.connect('clicked', lambda _b: self.reset_board())
+        done_b = Gtk.Button(label='Done')
+        done_b.set_valign(Gtk.Align.CENTER)
+        done_b.add_css_class('suggested-action')
+        done_b.connect('clicked', lambda _b: self.set_arranging(False))
+        self.arrange_bar.append(ab_text)
+        self.arrange_bar.append(reset_b)
+        self.arrange_bar.append(done_b)
+
+        arrange_b = Gtk.Button(
+            halign=Gtk.Align.END,
+            tooltip_text='Move or hide the cards on this board')
+        arrange_b.set_child(Adw.ButtonContent(
+            icon_name='document-edit-symbolic', label='Arrange board',
+            can_shrink=True))
+        arrange_b.add_css_class('flat')
+        arrange_b.add_css_class('dim-label')
+        arrange_b.connect('clicked', lambda _b: self.set_arranging(True))
+        self.arrange_foot = arrange_b
+
         cards = ColumnBox(spacing=16, max_columns=3)
         cards.set_margin_top(20)
         cards.set_margin_bottom(28)
         cards.set_margin_start(16)
         cards.set_margin_end(16)
-        for w in (self.out_card.card, self.in_card.card, self.fav.card):
-            w.set_valign(Gtk.Align.START)
-            cards.append(w)
+        self.cards = cards
+
+        # The order of this list IS the default board, so the reading order
+        # argued for above is stated once: `_order` falls back to it for
+        # anything the user has not moved.  The ids are permanent -- they are
+        # what ends up in ui.json -- so rename a title freely but never an id.
+        self.board = [
+            _BoardCard(self, 'output', 'Default output', self.out_card.card),
+            _BoardCard(self, 'input', 'Default input', self.in_card.card),
+            _BoardCard(self, 'favourites', 'Favourites', self.fav.card),
+            _BoardCard(self, 'status', 'Status', self.hero, span=True),
+            _BoardCard(self, 'playing', 'Playing now', play_card),
+            _BoardCard(self, 'running', 'Running audio objects', run_card),
+            _BoardCard(self, 'actions', 'Quick actions', qa_card),
+            _BoardCard(self, 'latency', 'Latency calculator', calc_card),
+        ]
+        self._hidden = set(prefs.get('dashboard_hidden') or [])
+
+        # The alert is deliberately NOT arrangeable.  Its visibility already
+        # belongs to `refresh()`, which would fight a user's hidden flag, and
+        # a warning that audio is not working is not something to let anyone
+        # bury under cards they have rearranged -- so it is pinned to the top
+        # of the board.  It only appears when something is actually wrong.
+        cards.append(self.arrange_bar, span=True)
         cards.append(self.alert, span=True)
-        cards.append(self.hero, span=True)
-        for w in (play_card, run_card, qa_card, calc_card):
-            w.set_valign(Gtk.Align.START)
-            cards.append(w)
+        for bc in self.board:
+            cards.append(bc.overlay, span=bc.span)
+        cards.append(self.arrange_foot, span=True)
+        self._apply_board()
 
         # No clamp: ColumnBox already refuses to stretch a card past MAX_COL,
         # so the width is spent on more columns and the bands span the same

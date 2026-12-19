@@ -111,6 +111,14 @@ PREFS: list[Pref] = [
     # name.  Learned, never authoritative: the live description always wins.
     Pref('favorite_labels', {}, 'data'),
     Pref('graph_positions', {}, 'data'),     # node.name -> [x, y]
+    # Dashboard → Overview, the board as the user arranged it.  Card *ids*,
+    # never indices: an index moves under the user the moment a card is added
+    # or removed.  Both lists are advisory -- an id that no longer exists is
+    # ignored, and a card missing from `dashboard_order` keeps its built-in
+    # position -- so a card added in a later release turns up where its
+    # author put it instead of vanishing from an arranged board.
+    Pref('dashboard_order', [], 'data'),     # card ids, in the chosen order
+    Pref('dashboard_hidden', [], 'data'),    # card ids put away
 ]
 
 BY_KEY = {p.key: p for p in PREFS}
